@@ -193,7 +193,20 @@ func (r *Runtime) prepAttributes(
 			}
 
 			a.Version = last.Version + 1
-			a.Versions = append(last.Versions, last)
+			// Ephemeral attributes are documented as transient and "only
+			// synced to the connected clients" (schema/attribute.graphqls
+			// L38-43). Retaining a .Versions chain on an ephemeral attr
+			// holds memory that the documented `versions(...)` query API
+			// cannot meaningfully expose: ephemeral attrs never reach
+			// disk, so the chain can never survive a runtime restart,
+			// and "an ephemeral Attribute cannot become non-ephemeral
+			// and vice versa" (same schema doc) means there is no path
+			// by which the chain becomes durable later. The Version
+			// counter still increments so resolvers reading .version
+			// continue to see a meaningful "Nth update" value.
+			if !a.Ephemeral {
+				a.Versions = append(last.Versions, last)
+			}
 		}
 
 		attrs = append(attrs, a)
@@ -249,10 +262,33 @@ func (r *Runtime) setAttributes(
 			scope.Attributes = append(scope.Attributes, attr)
 		}
 
+		// For ephemeral updates, evict the prior version from the
+		// runtime entity registries before we overwrite the scope map
+		// below. Without this the prior *Attribute stays pinned by
+		// r.attributesMap[prior.ID] and r.values[prior.ID] for the
+		// life of the runtime, even though it's no longer reachable
+		// from any scope. Combined with the .Versions skip in
+		// prepAttributes, this makes ephemeral attrs truly transient
+		// in memory, matching the schema-level documentation.
+		if attr.Ephemeral {
+			if prior, ok := scope.AttributesMap[attr.LookupKey()]; ok {
+				delete(r.attributesMap, prior.ID)
+				delete(r.values, prior.ID)
+			}
+		}
+
 		scope.AttributesMap[attr.LookupKey()] = attr
 
-		// Add attribute to global vars
-		r.attributes = append(r.attributes, attr)
+		// Add attribute to global vars. The r.attributes slice is
+		// only iterated at load time (associateAttributes /
+		// findAttributes in load.go), where it is used to reconstruct
+		// scope.Attributes from persisted records. Ephemeral attrs
+		// are never persisted, are never seen at load, and the slice
+		// is never read at runtime — so skipping the append for
+		// ephemeral is a pure-memory win with no behavior change.
+		if !attr.Ephemeral {
+			r.attributes = append(r.attributes, attr)
+		}
 		r.attributesMap[attr.ID] = attr
 		r.values[attr.ID] = attr
 
